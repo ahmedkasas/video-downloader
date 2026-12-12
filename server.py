@@ -1,1 +1,683 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Video Downloader - runs on your own machine. Free, no accounts, no ads.
+
+    python3 server.py          -> open http://127.0.0.1:8765
+    python3 server.py --lan    -> also reachable from your phone on the same Wi-Fi
+
+First run installs yt-dlp by itself (and a bundled ffmpeg if none is found).
+"""
+
+import argparse
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import uuid
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, quote, urlparse
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DOWNLOAD_DIR = os.environ.get("DOWNLOAD_DIR") or os.path.join(BASE_DIR, "downloads")
+JOBS = {}
+LOCK = threading.Lock()
+TOKEN = ""
+KEY_MODE = False
+FFMPEG_PATH = None
+IS_WINDOWS = os.name == "nt"
+
+
+# ---------------------------------------------------------------- setup
+
+def pip_install(pkg):
+    for extra in (["--user"], []):
+        cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "--quiet"] + extra + [pkg]
+        try:
+            subprocess.check_call(cmd)
+            return True
+        except subprocess.CalledProcessError:
+            continue
+    return False
+
+
+def ensure_ytdlp():
+    try:
+        subprocess.check_output([sys.executable, "-m", "yt_dlp", "--version"],
+                                stderr=subprocess.STDOUT, timeout=120)
+        return True
+    except Exception:
+        pass
+    print("First run: installing yt-dlp ...")
+    if pip_install("yt-dlp"):
+        return True
+    print("\nCould not install yt-dlp automatically.")
+    print("Run this in a terminal:  %s -m pip install -U yt-dlp" % sys.executable)
+    return False
+
+
+def find_ffmpeg():
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        pass
+    print("ffmpeg not found. Installing a bundled copy (one time) ...")
+    if pip_install("imageio-ffmpeg"):
+        try:
+            import imageio_ffmpeg
+            return imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            pass
+    return None
+
+
+def ytdlp():
+    return [sys.executable, "-m", "yt_dlp"]
+
+
+def env():
+    return dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+
+
+# ---------------------------------------------------------------- jobs
+
+def clean_err(text):
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    for l in reversed(lines):
+        if l.startswith("ERROR:"):
+            return l[6:].strip()
+    return lines[-1] if lines else "unknown error"
+
+
+def friendly(err):
+    e = err.lower()
+    if "sign in to confirm" in e or "not a bot" in e:
+        return "يوتيوب طلب تحقق أمني. افتح «خيارات متقدمة» واختر متصفحك في الكوكيز."
+    if "logged-in" in e or "login required" in e or "authentication" in e or "cookies" in e:
+        return "هذا الموقع يطلب تسجيل دخول. افتح «خيارات متقدمة» واختر متصفحك في الكوكيز."
+    if "private video" in e or "unavailable" in e or "not available" in e:
+        return "الفيديو غير متاح أو خاص."
+    if "unsupported url" in e:
+        return "هذا الرابط غير مدعوم."
+    if "http error 403" in e:
+        return "الموقع رفض الطلب (403). جرّب الكوكيز من المتصفح."
+    if "http error 404" in e:
+        return "الرابط غير موجود (404)."
+    if "cookie" in e and ("copy" in e or "decrypt" in e or "dpapi" in e or "locked" in e):
+        return "ما قدر يقرأ كوكيز المتصفح. سكّر المتصفح كامل وجرّب مرة ثانية."
+    if "ffmpeg" in e and ("not found" in e or "not installed" in e):
+        return "ffmpeg مش موجود، فما قدر يدمج الجودة العالية. أعد تشغيل البرنامج وهو بينزّله لحاله."
+    if "timed out" in e or "timeout" in e:
+        return "انتهت مهلة الاتصال. جرّب مرة ثانية."
+    return "تعذّر التحميل."
+
+
+def format_args(quality):
+    if quality == "audio":
+        return ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", "0"]
+    if quality == "best":
+        fmt = "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b"
+    else:
+        fmt = ("bv*[height<=%s][ext=mp4]+ba[ext=m4a]/bv*[height<=%s]+ba/b[height<=%s]/b"
+               % (quality, quality, quality))
+    return ["-f", fmt, "--merge-output-format", "mp4"]
+
+
+def run_job(job_id, url, quality, cookies):
+    job = JOBS[job_id]
+    cmd = ytdlp() + [
+        "--no-playlist", "--newline", "--progress", "--no-simulate", "--no-warnings",
+        "--socket-timeout", "30", "--retries", "5", "--fragment-retries", "10",
+        "--concurrent-fragments", "4", "--trim-filenames", "120",
+        "--progress-template",
+        "DL|%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+        "--print", "after_move:FILE:%(filepath)s",
+        "-o", os.path.join(DOWNLOAD_DIR, "%(title).120B [%(id)s].%(ext)s"),
+    ]
+    if IS_WINDOWS:
+        cmd.append("--windows-filenames")
+    if FFMPEG_PATH:
+        cmd += ["--ffmpeg-location", FFMPEG_PATH]
+    if cookies:
+        cmd += ["--cookies-from-browser", cookies]
+    cmd += format_args(quality)
+    cmd.append(url)
+
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, encoding="utf-8", errors="replace", env=env())
+    except Exception as exc:
+        job.update(state="error", message=str(exc))
+        return
+
+    tail = []
+    for line in proc.stdout:
+        line = line.rstrip("\n")
+        tail.append(line)
+        if len(tail) > 40:
+            tail.pop(0)
+        if line.startswith("DL|"):
+            parts = line.split("|")
+            try:
+                pct = parts[1].replace("%", "").strip()
+                if re.match(r"^[0-9.]+$", pct):
+                    job["percent"] = float(pct)
+                job["speed"] = parts[2].strip()
+                job["eta"] = parts[3].strip()
+            except Exception:
+                pass
+            job["state"] = "downloading"
+        elif line.startswith("FILE:"):
+            job["file"] = line[5:].strip()
+            job["state"] = "saving"
+        elif line.startswith("[Merger]") or line.startswith("[ExtractAudio]"):
+            job.update(state="merging", percent=100)
+    proc.wait()
+
+    if proc.returncode == 0 and job.get("file") and os.path.exists(job["file"]):
+        job["size"] = os.path.getsize(job["file"])
+        job["name"] = os.path.basename(job["file"])
+        job.update(state="done", percent=100)
+        return
+    err = clean_err("\n".join(tail))
+    job.update(state="error", message=friendly(err), raw=err)
+
+
+def probe(url, cookies):
+    cmd = ytdlp() + ["-J", "--no-playlist", "--no-warnings", "--socket-timeout", "20"]
+    if cookies:
+        cmd += ["--cookies-from-browser", cookies]
+    cmd.append(url)
+    out = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                         errors="replace", timeout=90, env=env())
+    if out.returncode != 0:
+        err = clean_err(out.stderr or out.stdout)
+        return {"ok": False, "error": friendly(err), "raw": err}
+    d = json.loads(out.stdout)
+    heights = sorted({f.get("height") for f in (d.get("formats") or []) if f.get("height")}, reverse=True)
+    return {"ok": True, "title": d.get("title") or "",
+            "uploader": d.get("uploader") or d.get("channel") or "",
+            "duration": d.get("duration") or 0,
+            "thumbnail": d.get("thumbnail") or "",
+            "heights": heights[:8]}
+
+
+# ---------------------------------------------------------------- http
+
+def lan_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    except Exception:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+GATE = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>منزّل الفيديو</title>
+<style>body{margin:0;background:#f4f1ec;font-family:-apple-system,"Segoe UI",Tahoma,Arial,sans-serif;
+color:#171614;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:24px}
+.card{background:#fff;border-radius:24px;padding:28px 24px;max-width:420px;width:100%;
+box-shadow:0 12px 32px rgba(23,22,20,.08)}h1{font-size:22px;margin:0 0 8px}
+p{color:#6f6a63;font-size:15px;line-height:1.6;margin:0 0 16px}
+input{width:100%;padding:13px;border:1px solid #e6e0d8;border-radius:12px;font-size:16px;
+direction:ltr;text-align:left;font-family:inherit}button{margin-top:12px;width:100%;padding:13px;
+border:0;border-radius:12px;background:#0f7b6c;color:#fff;font-size:16px;font-weight:600;font-family:inherit;cursor:pointer}
+</style></head><body><div class="card"><h1>منزّل الفيديو</h1>
+<p>الموقع محمي بكلمة سر. اكتبها لتدخل.</p>
+<form onsubmit="location.href='/?t='+encodeURIComponent(document.getElementById('k').value);return false">
+<input id="k" autocomplete="off" placeholder="كلمة السر"><button>دخول</button></form></div></body></html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "VideoDownloader/1.0"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, ensure_ascii=False))
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if not n:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n).decode("utf-8"))
+        except Exception:
+            return {}
+
+    def _authed(self, qs):
+        return qs.get("t", [""])[0] == TOKEN
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        qs = parse_qs(u.query)
+        if u.path in ("/", "/index.html"):
+            if KEY_MODE and not self._authed(qs):
+                self._send(200, GATE, "text/html; charset=utf-8")
+                return
+            page = PAGE.replace("__TOKEN__", TOKEN)
+            self._send(200, page, "text/html; charset=utf-8")
+            return
+        if u.path == "/api/job":
+            jid = qs.get("id", [""])[0]
+            job = JOBS.get(jid)
+            if not job:
+                self._json({"ok": False, "error": "not found"}, 404)
+                return
+            self._json({"ok": True, "job": {k: v for k, v in job.items() if k != "file"}})
+            return
+        if u.path == "/api/file":
+            jid = qs.get("id", [""])[0]
+            job = JOBS.get(jid)
+            if not job or job.get("state") != "done" or not job.get("file"):
+                self._json({"ok": False, "error": "not ready"}, 404)
+                return
+            path = job["file"]
+            if not os.path.exists(path):
+                self._json({"ok": False, "error": "file gone"}, 404)
+                return
+            size = os.path.getsize(path)
+            low = path.lower()
+            ctype = ("audio/mpeg" if low.endswith(".mp3") else
+                     "video/webm" if low.endswith(".webm") else
+                     "video/x-matroska" if low.endswith(".mkv") else "video/mp4")
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Disposition",
+                             "attachment; filename*=UTF-8''%s" % quote(os.path.basename(path)))
+            self.end_headers()
+            with open(path, "rb") as fh:
+                shutil.copyfileobj(fh, self.wfile, 256 * 1024)
+            return
+        self._json({"ok": False, "error": "not found"}, 404)
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        qs = parse_qs(u.query)
+        data = self._body()
+        if not self._authed(qs):
+            self._json({"ok": False, "error": "bad token"}, 403)
+            return
+        url = (data.get("url") or "").strip()
+        if not url.lower().startswith(("http://", "https://")):
+            self._json({"ok": False, "error": "الرابط غير صالح."})
+            return
+        cookies = (data.get("cookies") or "").strip()
+        if u.path == "/api/info":
+            try:
+                self._json(probe(url, cookies))
+            except subprocess.TimeoutExpired:
+                self._json({"ok": False, "error": "انتهت المهلة. جرّب مرة ثانية."})
+            except Exception as exc:
+                self._json({"ok": False, "error": str(exc)})
+            return
+        if u.path == "/api/download":
+            jid = uuid.uuid4().hex[:12]
+            JOBS[jid] = {"id": jid, "state": "queued", "percent": 0, "speed": "",
+                         "eta": "", "url": url, "message": "", "name": "", "size": 0}
+            threading.Thread(target=run_job, daemon=True,
+                             args=(jid, url, str(data.get("quality") or "best"), cookies)).start()
+            self._json({"ok": True, "id": jid})
+            return
+        self._json({"ok": False, "error": "not found"}, 404)
+
+
+def main():
+    global TOKEN, FFMPEG_PATH, KEY_MODE
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except Exception:
+        pass
+    ap = argparse.ArgumentParser(description="Local video downloader")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT") or 8765))
+    ap.add_argument("--lan", action="store_true", help="also listen on your local network (for your phone)")
+    ap.add_argument("--host", default=None, help="listen address (default 127.0.0.1, 0.0.0.0 with --lan)")
+    ap.add_argument("--key", default=os.environ.get("SITE_KEY", ""),
+                    help="require this key to use the site (also read from SITE_KEY)")
+    args = ap.parse_args()
+
+    if not ensure_ytdlp():
+        sys.exit(1)
+    FFMPEG_PATH = find_ffmpeg()
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    TOKEN = args.key or secrets.token_urlsafe(9)
+    KEY_MODE = bool(args.key)
+
+    host = args.host or ("0.0.0.0" if args.lan else "127.0.0.1")
+    srv = None
+    for port in range(args.port, args.port + 20):
+        try:
+            srv = ThreadingHTTPServer((host, port), Handler)
+            args.port = port
+            break
+        except OSError:
+            continue
+    if srv is None:
+        print("ما في منفذ فاضي. سكّر أي نسخة تانية شغالة وجرّب من جديد.")
+        sys.exit(1)
+    local = "http://127.0.0.1:%d/?t=%s" % (args.port, TOKEN)
+    print("")
+    print("  منزّل الفيديو شغّال.")
+    print("  على هذا الجهاز:  %s" % local)
+    if args.lan:
+        print("  من الموبايل (نفس الواي فاي):  http://%s:%d/?t=%s" % (lan_ip(), args.port, TOKEN))
+    if args.host == "0.0.0.0" and not args.lan:
+        print("  الموقع جاهز على المنفذ %d، المفتاح: %s" % (args.port, TOKEN))
+    if not FFMPEG_PATH:
+        print("  تنبيه: ما في ffmpeg، فالجودة العالية المدمجة (1080p+) ما رح تشتغل.")
+    print("  التحميلات بتتخزن في:  %s" % DOWNLOAD_DIR)
+    print("  لإيقاف البرنامج: Ctrl+C")
+    print("")
+    if not args.lan and host == "127.0.0.1":
+        try:
+            webbrowser.open(local)
+        except Exception:
+            pass
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\nتم الإيقاف.")
+
+
+
+# ---------------------------------------------------------------- page
+
+PAGE = r"""<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>منزّل الفيديو</title>
+<style>
+  :root{--bg:#f4f1ec;--card:#fff;--ink:#171614;--muted:#6f6a63;--line:#e6e0d8;
+        --teal:#0f7b6c;--teal-dark:#0b5f54;--sand:#f7f3ec;--red:#a5301f}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);padding:24px 16px 48px;
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Naskh Arabic",Tahoma,Arial,sans-serif;
+    -webkit-font-smoothing:antialiased}
+  .card{max-width:620px;margin:0 auto;background:var(--card);border-radius:24px;padding:28px 24px 22px;
+    box-shadow:0 1px 2px rgba(23,22,20,.06),0 12px 32px rgba(23,22,20,.08)}
+  h1{font-size:26px;line-height:1.25;margin:0 0 6px;letter-spacing:-.2px}
+  .sub{margin:0 0 20px;color:var(--muted);font-size:15px;line-height:1.6}
+  .lbl{display:block;font-size:13px;color:var(--muted);margin:0 0 6px}
+  input[type=url]{width:100%;padding:14px;border:1px solid var(--line);border-radius:12px;
+    font-size:16px;font-family:inherit;background:#fff;color:var(--ink);direction:ltr;text-align:left}
+  input[type=url]:focus{outline:none;border-color:var(--teal);box-shadow:0 0 0 3px rgba(15,123,108,.12)}
+  .row{display:flex;gap:10px;margin-top:12px;flex-wrap:wrap}
+  button{font-family:inherit;font-size:15px;border-radius:12px;padding:13px 18px;border:1px solid transparent;
+    cursor:pointer;transition:.15s}
+  button.primary{background:var(--teal);color:#fff;font-weight:600;flex:1;min-width:150px}
+  button.primary:hover{background:var(--teal-dark)}
+  button.secondary{background:#fff;border-color:var(--line);color:var(--ink)}
+  button.secondary:hover{border-color:#cfc6ba}
+  button:disabled{opacity:.5;cursor:default}
+  .qual{display:flex;flex-wrap:wrap;gap:8px;margin-top:18px}
+  .chip{background:var(--sand);border:1px solid var(--line);color:var(--ink);padding:9px 14px;
+    font-size:14px;border-radius:999px}
+  .chip.on{background:var(--teal);border-color:var(--teal);color:#fff;font-weight:600}
+  .chip.off{opacity:.35}
+  details.adv{margin-top:18px;border-top:1px solid var(--line);padding-top:14px}
+  details.adv summary{cursor:pointer;font-size:14px;color:var(--muted);list-style:none}
+  details.adv summary::-webkit-details-marker{display:none}
+  details.adv summary:before{content:"+ ";color:var(--teal);font-weight:700}
+  details.adv[open] summary:before{content:"- "}
+  .advbody{margin-top:12px;font-size:14px;color:var(--muted);line-height:1.7}
+  select{font-family:inherit;font-size:15px;padding:10px 12px;border:1px solid var(--line);
+    border-radius:10px;background:#fff;color:var(--ink);width:100%}
+  .meta{display:none;gap:12px;margin-top:18px;padding:12px;border:1px solid var(--line);
+    border-radius:14px;background:var(--sand);align-items:flex-start}
+  .meta.show{display:flex}
+  .meta img{width:96px;height:56px;object-fit:cover;border-radius:8px;background:#ddd;flex:0 0 auto}
+  .meta .t{font-size:14px;font-weight:600;line-height:1.5;word-break:break-word}
+  .meta .u{font-size:12px;color:var(--muted);margin-top:3px}
+  .prog{display:none;margin-top:18px}
+  .prog.show{display:block}
+  .bar{height:8px;background:#ece7df;border-radius:99px;overflow:hidden}
+  .bar > i{display:block;height:100%;width:0;background:var(--teal);transition:width .3s}
+  .pinfo{display:flex;justify-content:space-between;font-size:13px;color:var(--muted);margin-top:8px}
+  .note{margin-top:16px;font-size:14px;line-height:1.7;padding:12px 14px;border-radius:12px;display:none}
+  .note.show{display:block}
+  .note.err{background:#fdf1ee;color:var(--red);border:1px solid #f3d7d0}
+  .note.ok{background:#eef7f4;color:var(--teal-dark);border:1px solid #cfe8e1}
+  .note small{display:block;color:var(--muted);margin-top:6px;font-size:12px;direction:ltr;text-align:left;word-break:break-all}
+  a.save{display:none;margin-top:12px;text-align:center;background:var(--teal);color:#fff;
+    text-decoration:none;font-weight:600;padding:14px;border-radius:12px}
+  a.save.show{display:block}
+  .foot{margin:22px 0 0;padding-top:14px;border-top:1px solid var(--line);font-size:12.5px;
+    color:var(--muted);line-height:1.7}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>منزّل الفيديو</h1>
+  <p class="sub">الصق رابط فيديو من أي منصة، اختار الجودة، ونزّله بأعلى دقة متوفرة.</p>
+
+  <label class="lbl" for="url">رابط الفيديو</label>
+  <input id="url" type="url" inputmode="url" autocomplete="off" spellcheck="false"
+         placeholder="https://www.youtube.com/watch?v=...">
+
+  <div class="row">
+    <button class="primary" id="go">تحميل</button>
+    <button class="secondary" id="paste">لصق وتحميل</button>
+  </div>
+
+  <div class="qual" id="qual"></div>
+
+  <details class="adv">
+    <summary>خيارات متقدمة</summary>
+    <div class="advbody">
+      <label class="lbl" for="cookies">كوكيز المتصفح (إذا طلب الموقع تسجيل دخول)</label>
+      <select id="cookies">
+        <option value="">بدون</option>
+        <option value="chrome">Chrome</option>
+        <option value="edge">Edge</option>
+        <option value="firefox">Firefox</option>
+        <option value="safari">Safari</option>
+        <option value="brave">Brave</option>
+        <option value="opera">Opera</option>
+        <option value="chromium">Chromium</option>
+      </select>
+      <div style="margin-top:8px">على ويندوز، سكّر المتصفح قبل التحميل إذا اخترت الكوكيز.</div>
+    </div>
+  </details>
+
+  <div class="meta" id="meta">
+    <img id="thumb" alt="">
+    <div><div class="t" id="title"></div><div class="u" id="upl"></div></div>
+  </div>
+
+  <div class="prog" id="prog">
+    <div class="bar"><i id="fill"></i></div>
+    <div class="pinfo"><span id="pct">0%</span><span id="spd"></span></div>
+  </div>
+
+  <div class="note" id="note"></div>
+  <a class="save" id="save" download>حفظ الفيديو على الجهاز</a>
+
+  <p class="foot">كل شي يشتغل على جهازك، بدون حساب وبدون مقابل. الملفات تتخزن بمجلد
+    <b style="direction:ltr;unicode-bidi:embed">downloads</b> جنب البرنامج.</p>
+</div>
+
+<script>
+(function () {
+  var TOKEN = new URLSearchParams(location.search).get("t") || "";
+  var $ = function (id) { return document.getElementById(id); };
+  var input = $("url"), goBtn = $("go"), pasteBtn = $("paste");
+  var chosen = "best", infoTimer = null, pollTimer = null;
+
+  var LABELS = [["best", "أفضل جودة"], ["2160", "4K"], ["1440", "1440p"],
+                ["1080", "1080p"], ["720", "720p"], ["480", "480p"], ["audio", "صوت MP3"]];
+
+  function renderChips(heights) {
+    var box = $("qual"); box.innerHTML = "";
+    LABELS.forEach(function (pair) {
+      var v = pair[0], b = document.createElement("button");
+      b.className = "chip" + (v === chosen ? " on" : "");
+      b.textContent = pair[1];
+      b.type = "button";
+      if (heights && heights.length && /^[0-9]+$/.test(v)) {
+        var h = parseInt(v, 10);
+        if (h > heights[0]) b.className += " off";
+      }
+      b.onclick = function () { chosen = v; renderChips(heights); };
+      box.appendChild(b);
+    });
+  }
+  renderChips(null);
+
+  function note(kind, text, extra) {
+    var n = $("note");
+    n.className = "note show " + kind;
+    n.innerHTML = "";
+    n.appendChild(document.createTextNode(text));
+    if (extra) { var s = document.createElement("small"); s.textContent = extra; n.appendChild(s); }
+  }
+  function clearNote() { $("note").className = "note"; }
+
+  function api(path, body) {
+    return fetch(path + "?t=" + encodeURIComponent(TOKEN), {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {})
+    }).then(function (r) { return r.json(); });
+  }
+
+  function fetchInfo() {
+    var url = input.value.trim();
+    if (!/^https?:\/\/\S+$/i.test(url)) return;
+    $("meta").className = "meta";
+    api("/api/info", { url: url, cookies: $("cookies").value }).then(function (d) {
+      if (!d.ok) return;
+      $("title").textContent = d.title || "";
+      var bits = [];
+      if (d.uploader) bits.push(d.uploader);
+      if (d.duration) bits.push(Math.round(d.duration / 60) + " دقيقة");
+      if (d.heights && d.heights.length) bits.push("حتى " + d.heights[0] + "p");
+      $("upl").textContent = bits.join(" · ");
+      if (d.thumbnail) { $("thumb").src = d.thumbnail; $("thumb").style.display = ""; }
+      else { $("thumb").style.display = "none"; }
+      $("meta").className = "meta show";
+      renderChips(d.heights || null);
+    }).catch(function () {});
+  }
+
+  input.addEventListener("input", function () {
+    clearTimeout(infoTimer);
+    infoTimer = setTimeout(fetchInfo, 700);
+  });
+
+  function start(url) {
+    if (!/^https?:\/\/\S+$/i.test(url)) { note("err", "الصق رابط فيديو أول."); input.focus(); return; }
+    clearNote(); $("save").className = "save"; $("meta").className = "meta";
+    goBtn.disabled = true; pasteBtn.disabled = true;
+    $("prog").className = "prog show"; $("fill").style.width = "0%";
+    $("pct").textContent = "0%"; $("spd").textContent = "جاري التحضير...";
+
+    api("/api/download", { url: url, quality: chosen, cookies: $("cookies").value })
+      .then(function (d) {
+        if (!d.ok) { throw new Error(d.error || "خطأ"); }
+        poll(d.id);
+      })
+      .catch(function (e) {
+        $("prog").className = "prog";
+        note("err", e.message || "تعذّر بدء التحميل.");
+        goBtn.disabled = false; pasteBtn.disabled = false;
+      });
+  }
+
+  function poll(id) {
+    clearInterval(pollTimer);
+    pollTimer = setInterval(function () {
+      fetch("/api/job?id=" + id).then(function (r) { return r.json(); }).then(function (d) {
+        if (!d.ok) return;
+        var j = d.job;
+        $("fill").style.width = (j.percent || 0) + "%";
+        $("pct").textContent = Math.round(j.percent || 0) + "%";
+        if (j.state === "downloading") {
+          $("spd").textContent = "";
+          if (j.speed) { var sp = document.createElement("span"); sp.dir = "ltr"; sp.textContent = j.speed; $("spd").appendChild(sp); }
+          if (j.eta && j.eta !== "NA") {
+            $("spd").appendChild(document.createTextNode(" · باقي "));
+            var et = document.createElement("span"); et.dir = "ltr"; et.textContent = j.eta; $("spd").appendChild(et);
+          }
+        } else if (j.state === "merging") {
+          $("spd").textContent = "عمّ دمجه بأعلى جودة...";
+        } else if (j.state === "saving") {
+          $("spd").textContent = "جاري الحفظ...";
+        } else if (j.state === "done") {
+          clearInterval(pollTimer);
+          goBtn.disabled = false; pasteBtn.disabled = false;
+          $("fill").style.width = "100%"; $("pct").textContent = "100%";
+          $("spd").textContent = j.size ? (j.size / 1048576).toFixed(1) + " MB" : "";
+          var a = $("save");
+          a.href = "/api/file?id=" + id;
+          a.setAttribute("download", j.name || "video.mp4");
+          a.textContent = "";
+          a.appendChild(document.createTextNode("حفظ على الجهاز "));
+          if (j.size) { var sz = document.createElement("span"); sz.dir = "ltr"; sz.textContent = "(" + (j.size / 1048576).toFixed(1) + " MB)"; a.appendChild(sz); }
+          a.className = "save show";
+          note("ok", "خلص التحميل: " + (j.name || ""), "أو افتحه من مجلد downloads جنب البرنامج.");
+        } else if (j.state === "error") {
+          clearInterval(pollTimer);
+          goBtn.disabled = false; pasteBtn.disabled = false;
+          $("prog").className = "prog";
+          note("err", j.message || "تعذّر التحميل.", j.raw || "");
+        }
+      }).catch(function () {});
+    }, 700);
+  }
+
+  goBtn.onclick = function () { start(input.value.trim()); };
+  pasteBtn.onclick = function () {
+    if (navigator.clipboard && navigator.clipboard.readText) {
+      navigator.clipboard.readText().then(function (txt) {
+        txt = (txt || "").trim();
+        if (!/^https?:\/\//i.test(txt)) { note("err", "الحافظة ما فيها رابط."); return; }
+        input.value = txt;
+        start(txt);
+      }).catch(function () {
+        note("err", "المتصفح منع القراءة من الحافظة. الصق الرابط يدوياً والصق زر تحميل.");
+        input.focus();
+      });
+    } else {
+      note("err", "المتصفح ما بيدعم اللصق التلقائي. الصق الرابط يدوياً.");
+      input.focus();
+    }
+  };
+  input.addEventListener("keydown", function (e) { if (e.key === "Enter") start(input.value.trim()); });
+})();
+</script>
+</body>
+</html>
+"""
+
+
+if __name__ == "__main__":
+    main()
 
