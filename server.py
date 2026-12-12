@@ -679,8 +679,7 @@ PAGE = r"""<!doctype html>
   <button class="wide" id="share" type="button">حفظ بالمعرض أو مشاركة</button>
   <div class="hint" id="hint"></div>
 
-  <p class="foot">كل شي يشتغل على جهازك، بدون حساب وبدون مقابل. الملفات تتخزن بمجلد
-    <b style="direction:ltr;unicode-bidi:embed">downloads</b> جنب البرنامج.</p>
+  <p class="foot">كل شي يشتغل على جهازك.</p>
 </div>
 
 <script>
@@ -818,15 +817,20 @@ PAGE = r"""<!doctype html>
 
           var h = $("hint");
           h.className = "hint show";
-          if (isIOS()) {
-            h.textContent = "لحفظه بالمعرض: اضغط مطوّل على الفيديو فوق واختار «حفظ بالفيديو». وإذا ما طلع الخيار، اضغط «حفظ على الجهاز» وبعدها من تطبيق الملفات اضغط مطوّل على الملف واختار مشاركة ثم حفظ بالفيديو.";
-          } else if (navigator.share && navigator.canShare && window.File) {
+          var canShareFiles = !!(navigator.share && navigator.canShare && window.File);
+          if (canShareFiles && !(j.size && j.size > SHARE_MAX)) {
             var sh = $("share");
             sh.className = "wide show";
-            sh.onclick = function () { shareFile(id, j.name || "video.mp4", j.size || 0); };
-            h.textContent = "على أندرويد: زر «مشاركة» بيفتح قائمة النظام، وبتقدر تختار Google Photos أو حفظ في الجهاز.";
+            sh.textContent = SHARE_LABEL;
+            sh.onclick = function () { onShareClick(); };
+            prepareShare(id, j.name || "video.mp4", tok);
+            h.textContent = isIOS()
+              ? "زر المشاركة بيفتح قائمة آيفون، واختار منها «حفظ الفيديو» وبينزل بالمعرض. وإذا ما فتح، اضغط مطوّل على الفيديو فوق واختار «حفظ بالفيديو»."
+              : "زر المشاركة بيفتح قائمة النظام، وبتقدر تختار Google Photos أو حفظ في الجهاز.";
+          } else if (canShareFiles) {
+            h.textContent = "الملف كبير على المشاركة (أكثر من 60 ميغا). اضغط مطوّل على الفيديو فوق واختار «حفظ بالفيديو»، أو استعمل «حفظ على الجهاز».";
           } else {
-            h.textContent = "هالمتصفح ما بيدعم المشاركة. استعمل «حفظ على الجهاز» وبعدها بتلاقي الملف بمجلد التنزيلات.";
+            h.textContent = "هالمتصفح ما بيدعم المشاركة. استعمل «حفظ على الجهاز»، أو اضغط مطوّل على الفيديو واختار «حفظ بالفيديو».";
           }
           if (j.noaudio) {
             note("err", "الفيديو نزل بدون صوت: المصدر نفسه بلا مسار صوتي.", "جرّب جودة تانية أو رابط تاني.");
@@ -843,45 +847,96 @@ PAGE = r"""<!doctype html>
     }, 700);
   }
 
+  var SHARE_MAX = 60 * 1048576;
+  var SHARE_LABEL = "حفظ بالمعرض أو مشاركة";
+  var shareFileObj = null, shareJobId = null, sharePending = false;
+  var shareProgress = 0, shareTotal = 0;
+
   function isIOS() {
     return /iPad|iPhone|iPod/.test(navigator.userAgent) ||
            (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   }
 
-  function shareFile(id, name, size) {
+  function setShareIdle() {
     var sh = $("share");
-    if (size && size > 60 * 1048576) {
-      note("err", "الملف أكبر من 60 ميغا، والمشاركة على الموبايل بتعلّق. استعمل «حفظ على الجهاز»، أو اضغط مطوّل على الفيديو واختار حفظ.");
+    sh.disabled = false;
+    sh.textContent = SHARE_LABEL;
+  }
+
+  // Fetch the finished file in the background, so a later tap can call
+  // navigator.share() immediately, inside the user gesture.
+  function prepareShare(id, name, tok) {
+    shareFileObj = null; shareJobId = id; sharePending = false;
+    shareProgress = 0; shareTotal = 0;
+    fetch("/api/file?id=" + id + tok)
+      .then(function (r) {
+        var total = parseInt(r.headers.get("Content-Length") || "0", 10);
+        shareTotal = total;
+        var ctype = r.headers.get("Content-Type") || "video/mp4";
+        if (!r.body || !r.body.getReader) {
+          return r.blob().then(function (b) { return new Blob([b], { type: ctype }); });
+        }
+        var reader = r.body.getReader(), chunks = [], got = 0;
+        function pump() {
+          return reader.read().then(function (res) {
+            if (res.done) { return new Blob(chunks, { type: ctype }); }
+            chunks.push(res.value);
+            got += res.value.length;
+            if (total > 0) {
+              shareProgress = Math.min(99, Math.round(got * 100 / total));
+              if (sharePending) { $("share").textContent = "لحظة... " + shareProgress + "%"; }
+            }
+            return pump();
+          });
+        }
+        return pump();
+      })
+      .then(function (blob) {
+        if (shareJobId !== id) { return; }
+        var f = null;
+        try { f = new File([blob], name, { type: blob.type || "video/mp4" }); } catch (e) { f = null; }
+        if (f && navigator.canShare && !navigator.canShare({ files: [f] })) { f = null; }
+        shareFileObj = f;
+        shareProgress = 100;
+        if (f && sharePending) { sharePending = false; openShareSheet(f); }
+        else if (!f && sharePending) {
+          sharePending = false; setShareIdle();
+          note("err", "الملف ما جهز. اضغط مطوّل على الفيديو واختار «حفظ بالفيديو»، أو استعمل «حفظ على الجهاز».");
+        }
+      })
+      .catch(function () {
+        if (sharePending) {
+          sharePending = false; setShareIdle();
+          note("err", "تعذّر تجهيز الملف للمشاركة. استعمل «حفظ على الجهاز».");
+        }
+      });
+  }
+
+  function openShareSheet(f) {
+    setShareIdle();
+    navigator.share({ files: [f], title: f.name }).catch(function (e) {
+      if (e && e.name === "AbortError") { return; }   // user closed the sheet
+      note("err", "المشاركة ما بتشتغل على هالمتصفح. اضغط مطوّل على الفيديو فوق واختار «حفظ بالفيديو»، أو استعمل «حفظ على الجهاز».");
+    });
+  }
+
+  function onShareClick() {
+    if (shareFileObj) { openShareSheet(shareFileObj); return; }   // synchronous, gesture intact
+    if (shareJobId) {
+      sharePending = true;
+      var sh = $("share");
+      sh.disabled = true;
+      sh.textContent = "لحظة... " + shareProgress + "%";
+      setTimeout(function () {
+        if (sharePending) {
+          sharePending = false;
+          setShareIdle();
+          note("err", "الملف لسا ما جهز. جرّب الزر مرة تانية بعد ثانية، أو اضغط مطوّل على الفيديو واختار «حفظ بالفيديو».");
+        }
+      }, 25000);
       return;
     }
-    var label = sh.textContent, fetched = false;
-    sh.disabled = true; sh.textContent = "عمّ بجهز الملف...";
-    var reset = function (msg) {
-      sh.disabled = false; sh.textContent = label;
-      if (msg) note("err", msg);
-    };
-    var ctrl = new AbortController();
-    var timer = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 20000);
-    fetch("/api/file?id=" + id + "&t=" + encodeURIComponent(TOKEN), { signal: ctrl.signal })
-      .then(function (r) { return r.blob(); })
-      .then(function (blob) {
-        clearTimeout(timer); fetched = true;
-        var f = new File([blob], name, { type: blob.type || "video/mp4" });
-        if (!(navigator.canShare && navigator.canShare({ files: [f] }))) {
-          throw new Error("unsupported");
-        }
-        return navigator.share({ files: [f], title: name });
-      })
-      .then(function () { reset(""); })
-      .catch(function (e) {
-        clearTimeout(timer);
-        if (e && e.name === "AbortError") {
-          if (fetched) { reset(""); return; }   // user closed the share sheet
-          reset("المشاركة طوّلت. جرّب «حفظ على الجهاز»، أو اضغط مطوّل على الفيديو واختار حفظ.");
-          return;
-        }
-        reset("المشاركة ما بتشتغل على هالمتصفح. اضغط مطوّل على الفيديو فوق واختار «حفظ بالفيديو»، أو استعمل «حفظ على الجهاز».");
-      });
+    note("err", "الملف كبير على المشاركة. اضغط مطوّل على الفيديو واختار «حفظ بالفيديو»، أو استعمل «حفظ على الجهاز».");
   }
 
   goBtn.onclick = function () { start(input.value.trim()); };
