@@ -154,6 +154,25 @@ def probe_streams(path):
             "acodec": (m.group(1).lower() if m else "")}
 
 
+def make_poster(path):
+    """Grab one frame as a JPEG so the preview is never a black box."""
+    ff = ffmpeg_bin()
+    if not ff:
+        return ""
+    out = os.path.splitext(path)[0] + ".poster.jpg"
+    for ss in ("1", "0"):
+        try:
+            r = subprocess.run([ff, "-y", "-hide_banner", "-loglevel", "error", "-ss", ss,
+                                "-i", path, "-frames:v", "1", "-vf", "scale=720:-2",
+                                "-q:v", "4", out],
+                               capture_output=True, text=True, errors="replace", timeout=120)
+        except Exception:
+            return ""
+        if r.returncode == 0 and os.path.exists(out) and os.path.getsize(out) > 1024:
+            return out
+    return ""
+
+
 def finalize(path):
     """Remux to a faststart mp4 with an AAC track. Returns (path, no_audio)."""
     info = probe_streams(path)
@@ -252,6 +271,7 @@ def run_job(job_id, url, quality, cookies):
             fixed, no_audio = finalize(job["file"])
             job["file"] = fixed
             job["noaudio"] = no_audio
+            job["poster"] = make_poster(fixed)
         job["size"] = os.path.getsize(job["file"])
         job["name"] = os.path.basename(job["file"])
         job.update(state="done", percent=100)
@@ -293,7 +313,7 @@ def lan_ip():
 
 
 GATE = """<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1"><title>منزّل الفيديو</title>
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>تحميل الفيديوهات من جميع المنصات</title>
 <style>body{margin:0;background:#f4f1ec;font-family:-apple-system,"Segoe UI",Tahoma,Arial,sans-serif;
 color:#171614;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:24px}
 .card{background:#fff;border-radius:24px;padding:28px 24px;max-width:420px;width:100%;
@@ -302,7 +322,7 @@ p{color:#6f6a63;font-size:15px;line-height:1.6;margin:0 0 16px}
 input{width:100%;padding:13px;border:1px solid #e6e0d8;border-radius:12px;font-size:16px;
 direction:ltr;text-align:left;font-family:inherit}button{margin-top:12px;width:100%;padding:13px;
 border:0;border-radius:12px;background:#0f7b6c;color:#fff;font-size:16px;font-weight:600;font-family:inherit;cursor:pointer}
-</style></head><body><div class="card"><h1>منزّل الفيديو</h1>
+</style></head><body><div class="card"><h1>تحميل الفيديوهات من جميع المنصات</h1>
 <p>الموقع محمي بكلمة سر. اكتبها لتدخل.</p>
 <form onsubmit="location.href='/?t='+encodeURIComponent(document.getElementById('k').value);return false">
 <input id="k" autocomplete="off" placeholder="كلمة السر"><button>دخول</button></form></div></body></html>"""
@@ -363,6 +383,18 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json({"ok": True, "job": {k: v for k, v in job.items() if k != "file"}})
             return
+        if u.path == "/api/poster":
+            if KEY_MODE and not self._authed(qs):
+                self._json({"ok": False, "error": "bad token"}, 403)
+                return
+            job = JOBS.get(qs.get("id", [""])[0])
+            poster = (job or {}).get("poster") or ""
+            if not poster or not os.path.exists(poster):
+                self._json({"ok": False, "error": "no poster"}, 404)
+                return
+            with open(poster, "rb") as fh:
+                self._send(200, fh.read(), "image/jpeg")
+            return
         if u.path in ("/api/file", "/api/media"):
             if KEY_MODE and not self._authed(qs):
                 self._json({"ok": False, "error": "bad token"}, 403)
@@ -414,9 +446,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Accept-Ranges", "bytes")
         if status == 206:
             self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
-        disp = "inline" if inline else "attachment"
-        self.send_header("Content-Disposition",
-                         "%s; filename*=UTF-8''%s" % (disp, quote(os.path.basename(path))))
+        if not inline:
+            self.send_header("Content-Disposition",
+                             "attachment; filename*=UTF-8''%s" % quote(os.path.basename(path)))
         self.end_headers()
         if self.command == "HEAD":
             return
@@ -529,7 +561,7 @@ PAGE = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>منزّل الفيديو</title>
+<title>تحميل الفيديوهات من جميع المنصات</title>
 <style>
   :root{--bg:#f4f1ec;--card:#fff;--ink:#171614;--muted:#6f6a63;--line:#e6e0d8;
         --teal:#0f7b6c;--teal-dark:#0b5f54;--sand:#f7f3ec;--red:#a5301f}
@@ -539,7 +571,7 @@ PAGE = r"""<!doctype html>
     -webkit-font-smoothing:antialiased}
   .card{max-width:620px;margin:0 auto;background:var(--card);border-radius:24px;padding:28px 24px 22px;
     box-shadow:0 1px 2px rgba(23,22,20,.06),0 12px 32px rgba(23,22,20,.08)}
-  h1{font-size:26px;line-height:1.25;margin:0 0 6px;letter-spacing:-.2px}
+  h1{font-size:23px;line-height:1.35;margin:0 0 8px;letter-spacing:-.2px}
   .sub{margin:0 0 20px;color:var(--muted);font-size:15px;line-height:1.6}
   .lbl{display:block;font-size:13px;color:var(--muted);margin:0 0 6px}
   input[type=url]{width:100%;padding:14px;border:1px solid var(--line);border-radius:12px;
@@ -599,7 +631,7 @@ PAGE = r"""<!doctype html>
 </head>
 <body>
 <div class="card">
-  <h1>منزّل الفيديو</h1>
+  <h1>تحميل الفيديوهات من جميع المنصات</h1>
   <p class="sub">الصق رابط فيديو من أي منصة، اختار الجودة، ونزّله بأعلى دقة متوفرة.</p>
 
   <label class="lbl" for="url">رابط الفيديو</label>
@@ -774,25 +806,32 @@ PAGE = r"""<!doctype html>
           if (j.size) { var sz = document.createElement("span"); sz.dir = "ltr"; sz.textContent = "(" + (j.size / 1048576).toFixed(1) + " MB)"; a.appendChild(sz); }
           a.className = "save show";
 
-          if (!(j.name || "").toLowerCase().endsWith(".mp3")) {
+          var isAudio = (j.name || "").toLowerCase().endsWith(".mp3");
+          if (!isAudio) {
             var vid = $("vid");
-            if (lastThumb) { vid.poster = lastThumb; }
+            vid.setAttribute("playsinline", "");
+            vid.setAttribute("webkit-playsinline", "true");
+            vid.poster = "/api/poster?id=" + id + tok;
             vid.src = "/api/media?id=" + id + tok;
             $("prev").className = "prev show";
           }
 
-          if (navigator.share && window.File) {
+          var h = $("hint");
+          h.className = "hint show";
+          if (isIOS()) {
+            h.textContent = "لحفظه بالمعرض: اضغط مطوّل على الفيديو فوق واختار «حفظ بالفيديو». وإذا ما طلع الخيار، اضغط «حفظ على الجهاز» وبعدها من تطبيق الملفات اضغط مطوّل على الملف واختار مشاركة ثم حفظ بالفيديو.";
+          } else if (navigator.share && navigator.canShare && window.File) {
             var sh = $("share");
             sh.className = "wide show";
             sh.onclick = function () { shareFile(id, j.name || "video.mp4", j.size || 0); };
-            var h = $("hint");
-            h.className = "hint show";
-            h.textContent = "على iPhone: من قائمة المشاركة اختار «حفظ الفيديو» وبينزل بالمعرض. على أندرويد: اختار Google Photos أو «حفظ في الجهاز».";
+            h.textContent = "على أندرويد: زر «مشاركة» بيفتح قائمة النظام، وبتقدر تختار Google Photos أو حفظ في الجهاز.";
+          } else {
+            h.textContent = "هالمتصفح ما بيدعم المشاركة. استعمل «حفظ على الجهاز» وبعدها بتلاقي الملف بمجلد التنزيلات.";
           }
           if (j.noaudio) {
             note("err", "الفيديو نزل بدون صوت: المصدر نفسه بلا مسار صوتي.", "جرّب جودة تانية أو رابط تاني.");
           } else {
-            note("ok", "خلص التحميل: " + (j.name || ""), "المعاينة فوق، وتحت في حفظ على الجهاز أو مشاركة.");
+            note("ok", "خلص التحميل: " + (j.name || ""), "المعاينة فوق، وتحت خيارات الحفظ.");
           }
         } else if (j.state === "error") {
           clearInterval(pollTimer);
@@ -804,28 +843,44 @@ PAGE = r"""<!doctype html>
     }, 700);
   }
 
+  function isIOS() {
+    return /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+           (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  }
+
   function shareFile(id, name, size) {
     var sh = $("share");
-    if (size && size > 150 * 1048576) {
-      note("err", "الملف أكبر من 150 ميغا، والمشاركة على الموبايل ممكن تفشل. استعمل «حفظ على الجهاز».");
+    if (size && size > 60 * 1048576) {
+      note("err", "الملف أكبر من 60 ميغا، والمشاركة على الموبايل بتعلّق. استعمل «حفظ على الجهاز»، أو اضغط مطوّل على الفيديو واختار حفظ.");
       return;
     }
-    var label = sh.textContent;
+    var label = sh.textContent, fetched = false;
     sh.disabled = true; sh.textContent = "عمّ بجهز الملف...";
-    fetch("/api/file?id=" + id + "&t=" + encodeURIComponent(TOKEN))
+    var reset = function (msg) {
+      sh.disabled = false; sh.textContent = label;
+      if (msg) note("err", msg);
+    };
+    var ctrl = new AbortController();
+    var timer = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 20000);
+    fetch("/api/file?id=" + id + "&t=" + encodeURIComponent(TOKEN), { signal: ctrl.signal })
       .then(function (r) { return r.blob(); })
       .then(function (blob) {
+        clearTimeout(timer); fetched = true;
         var f = new File([blob], name, { type: blob.type || "video/mp4" });
-        if (navigator.canShare && navigator.canShare({ files: [f] })) {
-          return navigator.share({ files: [f], title: name });
+        if (!(navigator.canShare && navigator.canShare({ files: [f] }))) {
+          throw new Error("unsupported");
         }
-        throw new Error("unsupported");
+        return navigator.share({ files: [f], title: name });
       })
-      .then(function () { sh.disabled = false; sh.textContent = label; })
+      .then(function () { reset(""); })
       .catch(function (e) {
-        sh.disabled = false; sh.textContent = label;
-        if (e && (e.name === "AbortError")) return;
-        note("err", "المتصفح ما بيدعم المشاركة بملف. استعمل «حفظ على الجهاز».");
+        clearTimeout(timer);
+        if (e && e.name === "AbortError") {
+          if (fetched) { reset(""); return; }   // user closed the share sheet
+          reset("المشاركة طوّلت. جرّب «حفظ على الجهاز»، أو اضغط مطوّل على الفيديو واختار حفظ.");
+          return;
+        }
+        reset("المشاركة ما بتشتغل على هالمتصفح. اضغط مطوّل على الفيديو فوق واختار «حفظ بالفيديو»، أو استعمل «حفظ على الجهاز».");
       });
   }
 
