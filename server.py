@@ -133,6 +133,68 @@ def format_args(quality):
     return ["-f", fmt, "--merge-output-format", "mp4"]
 
 
+def ffmpeg_bin():
+    return FFMPEG_PATH or shutil.which("ffmpeg")
+
+
+def probe_streams(path):
+    """Return {video, audio, acodec} using ffmpeg's own report. None if no ffmpeg."""
+    ff = ffmpeg_bin()
+    if not ff:
+        return None
+    try:
+        out = subprocess.run([ff, "-hide_banner", "-i", path],
+                             capture_output=True, text=True, errors="replace",
+                             timeout=120)
+    except Exception:
+        return None
+    txt = (out.stderr or "") + (out.stdout or "")
+    m = re.search(r"Audio:\s*([A-Za-z0-9_]+)", txt)
+    return {"video": "Video:" in txt, "audio": "Audio:" in txt,
+            "acodec": (m.group(1).lower() if m else "")}
+
+
+def finalize(path):
+    """Remux to a faststart mp4 with an AAC track. Returns (path, no_audio)."""
+    info = probe_streams(path)
+    if not info or not info["video"]:
+        return path, False
+    no_audio = not info["audio"]
+    ff = ffmpeg_bin()
+    if not ff:
+        return path, no_audio
+    base = os.path.splitext(path)[0]
+    tmp = base + ".tmp.mp4"
+    final = base + ".mp4"
+    args = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", path,
+            "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"]
+    if info["audio"] and info["acodec"] not in ("aac",):
+        args += ["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
+    else:
+        args += ["-c", "copy"]
+    args += ["-movflags", "+faststart", tmp]
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=1800)
+    except Exception:
+        return path, no_audio
+    if r.returncode == 0 and os.path.exists(tmp) and os.path.getsize(tmp) > 1024:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        try:
+            os.replace(tmp, final)
+            return final, no_audio
+        except OSError:
+            return tmp, no_audio
+    if os.path.exists(tmp):
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    return path, no_audio
+
+
 def run_job(job_id, url, quality, cookies):
     job = JOBS[job_id]
     cmd = ytdlp() + [
@@ -185,6 +247,11 @@ def run_job(job_id, url, quality, cookies):
     proc.wait()
 
     if proc.returncode == 0 and job.get("file") and os.path.exists(job["file"]):
+        job["state"] = "fixing"
+        if not job["file"].lower().endswith(".mp3"):
+            fixed, no_audio = finalize(job["file"])
+            job["file"] = fixed
+            job["noaudio"] = no_audio
         job["size"] = os.path.getsize(job["file"])
         job["name"] = os.path.basename(job["file"])
         job.update(state="done", percent=100)
@@ -691,6 +758,8 @@ PAGE = r"""<!doctype html>
           $("spd").textContent = "عمّ دمجه بأعلى جودة...";
         } else if (j.state === "saving") {
           $("spd").textContent = "جاري الحفظ...";
+        } else if (j.state === "fixing") {
+          $("spd").textContent = "عمّ بجهز الملف للجوال...";
         } else if (j.state === "done") {
           clearInterval(pollTimer);
           goBtn.disabled = false; pasteBtn.disabled = false;
@@ -720,7 +789,11 @@ PAGE = r"""<!doctype html>
             h.className = "hint show";
             h.textContent = "على iPhone: من قائمة المشاركة اختار «حفظ الفيديو» وبينزل بالمعرض. على أندرويد: اختار Google Photos أو «حفظ في الجهاز».";
           }
-          note("ok", "خلص التحميل: " + (j.name || ""), "المعاينة فوق، وتحت في حفظ على الجهاز أو مشاركة.");
+          if (j.noaudio) {
+            note("err", "الفيديو نزل بدون صوت: المصدر نفسه بلا مسار صوتي.", "جرّب جودة تانية أو رابط تاني.");
+          } else {
+            note("ok", "خلص التحميل: " + (j.name || ""), "المعاينة فوق، وتحت في حفظ على الجهاز أو مشاركة.");
+          }
         } else if (j.state === "error") {
           clearInterval(pollTimer);
           goBtn.disabled = false; pasteBtn.disabled = false;
