@@ -154,6 +154,29 @@ def probe_streams(path):
             "acodec": (m.group(1).lower() if m else "")}
 
 
+def clean_filename(path, job_id=""):
+    """Plain ASCII name: latin letters, digits, dash, underscore. Keeps .mp4."""
+    base = os.path.basename(path)
+    ext = os.path.splitext(base)[1].lower() or ".mp4"
+    m = re.search(r"\[([A-Za-z0-9_-]{5,})\]", base)
+    vid = m.group(1)[:11] if m else job_id[:11]
+    head = base.split("[")[0] if m else os.path.splitext(base)[0]
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", head).strip("-")[:40].strip("-")
+    if len(slug) < 3:
+        slug = "video"
+    new_base = slug + ("-" + vid if vid else "") + ext
+    new_path = os.path.join(os.path.dirname(path), new_base)
+    if os.path.abspath(new_path) != os.path.abspath(path):
+        try:
+            if os.path.exists(new_path):
+                os.remove(new_path)
+            os.replace(path, new_path)
+            return new_path
+        except OSError:
+            return path
+    return path
+
+
 def make_poster(path):
     """Grab one frame as a JPEG so the preview is never a black box."""
     ff = ffmpeg_bin()
@@ -271,6 +294,8 @@ def run_job(job_id, url, quality, cookies):
             fixed, no_audio = finalize(job["file"])
             job["file"] = fixed
             job["noaudio"] = no_audio
+            fixed = clean_filename(fixed, job_id)
+            job["file"] = fixed
             job["poster"] = make_poster(fixed)
         job["size"] = os.path.getsize(job["file"])
         job["name"] = os.path.basename(job["file"])
@@ -624,6 +649,8 @@ PAGE = r"""<!doctype html>
   button.wide.show{display:block}
   button.wide:hover{border-color:#cfc6ba}
   .hint{display:none;font-size:12.5px;color:var(--muted);line-height:1.75;margin-top:8px}
+  a.openfull{display:none;margin-top:8px;font-size:13px;color:var(--teal);text-decoration:none}
+  a.openfull.show{display:inline-block;padding:6px 0}
   .hint.show{display:block}
   .foot{margin:22px 0 0;padding-top:14px;border-top:1px solid var(--line);font-size:12.5px;
     color:var(--muted);line-height:1.7}
@@ -675,6 +702,7 @@ PAGE = r"""<!doctype html>
 
   <div class="note" id="note"></div>
   <div class="prev" id="prev"><video id="vid" controls playsinline preload="metadata"></video></div>
+  <a class="openfull" id="openfull" target="_blank" rel="noopener">افتح الفيديو بصفحة كاملة</a>
   <a class="save" id="save" download>حفظ الفيديو على الجهاز</a>
   <button class="wide" id="share" type="button">حفظ بالمعرض أو مشاركة</button>
   <div class="hint" id="hint"></div>
@@ -753,7 +781,7 @@ PAGE = r"""<!doctype html>
     if (!/^https?:\/\/\S+$/i.test(url)) { note("err", "الصق رابط فيديو أول."); input.focus(); return; }
     clearNote(); $("save").className = "save"; $("meta").className = "meta";
     $("prev").className = "prev"; $("vid").removeAttribute("src"); $("vid").load();
-    $("share").className = "wide"; $("hint").className = "hint";
+    $("share").className = "wide"; $("hint").className = "hint"; $("openfull").className = "openfull";
     goBtn.disabled = true; pasteBtn.disabled = true;
     $("prog").className = "prog show"; $("fill").style.width = "0%";
     $("pct").textContent = "0%"; $("spd").textContent = "جاري التحضير...";
@@ -813,6 +841,9 @@ PAGE = r"""<!doctype html>
             vid.poster = "/api/poster?id=" + id + tok;
             vid.src = "/api/media?id=" + id + tok;
             $("prev").className = "prev show";
+            var of = $("openfull");
+            of.href = "/api/media?id=" + id + tok;
+            of.className = "openfull show";
           }
 
           var h = $("hint");
@@ -825,7 +856,7 @@ PAGE = r"""<!doctype html>
             sh.onclick = function () { onShareClick(); };
             prepareShare(id, j.name || "video.mp4", tok);
             h.textContent = isIOS()
-              ? "زر المشاركة بيفتح قائمة آيفون، واختار منها «حفظ الفيديو» وبينزل بالمعرض. وإذا ما فتح، اضغط مطوّل على الفيديو فوق واختار «حفظ بالفيديو»."
+              ? "زر المشاركة بيفتح قائمة آيفون، واختار منها «حفظ الفيديو» وبينزل بالمعرض. وإذا ما نزل، اضغط مطوّل على الفيديو فوق واختار «حفظ بالفيديو». و«حفظ على الجهاز» بينزل الملف على تطبيق Files ← التنزيلات دايماً."
               : "زر المشاركة بيفتح قائمة النظام، وبتقدر تختار Google Photos أو حفظ في الجهاز.";
           } else if (canShareFiles) {
             h.textContent = "الملف كبير على المشاركة (أكثر من 60 ميغا). اضغط مطوّل على الفيديو فوق واختار «حفظ بالفيديو»، أو استعمل «حفظ على الجهاز».";
@@ -865,9 +896,30 @@ PAGE = r"""<!doctype html>
 
   // Fetch the finished file in the background, so a later tap can call
   // navigator.share() immediately, inside the user gesture.
+  function shareMime(name) {
+    var n = (name || "").toLowerCase();
+    if (n.endsWith(".mp4")) { return "video/mp4"; }
+    if (n.endsWith(".m4v")) { return "video/x-m4v"; }
+    if (n.endsWith(".mov")) { return "video/quicktime"; }
+    if (n.endsWith(".mp3")) { return "audio/mpeg"; }
+    return "";
+  }
+
+  function hideShare(reason) {
+    shareFileObj = null; shareJobId = null; sharePending = false;
+    $("share").className = "wide";
+    if (reason) {
+      var h = $("hint");
+      h.className = "hint show";
+      h.textContent = reason;
+    }
+  }
+
   function prepareShare(id, name, tok) {
     shareFileObj = null; shareJobId = id; sharePending = false;
     shareProgress = 0; shareTotal = 0;
+    var mime = shareMime(name);
+    if (!mime) { hideShare("صيغة الملف ما بتنفتح بالمعرض على الجوال. اضغط «حفظ على الجهاز»، أو اضغط مطوّل على الفيديو واختار «حفظ بالفيديو»."); return; }
     fetch("/api/file?id=" + id + tok)
       .then(function (r) {
         var total = parseInt(r.headers.get("Content-Length") || "0", 10);
@@ -894,14 +946,18 @@ PAGE = r"""<!doctype html>
       .then(function (blob) {
         if (shareJobId !== id) { return; }
         var f = null;
-        try { f = new File([blob], name, { type: blob.type || "video/mp4" }); } catch (e) { f = null; }
-        if (f && navigator.canShare && !navigator.canShare({ files: [f] })) { f = null; }
+        try { f = new File([blob], name, { type: mime }); } catch (e) { f = null; }
+        if (!f || !navigator.canShare || !navigator.canShare({ files: [f] })) {
+          hideShare("هالمتصفح ما بيسمح بمشاركة الفيديو من الصفحة. اضغط مطوّل على الفيديو فوق واختار «حفظ بالفيديو».");
+          return;
+        }
         shareFileObj = f;
         shareProgress = 100;
-        if (f && sharePending) { sharePending = false; openShareSheet(f); }
-        else if (!f && sharePending) {
-          sharePending = false; setShareIdle();
-          note("err", "الملف ما جهز. اضغط مطوّل على الفيديو واختار «حفظ بالفيديو»، أو استعمل «حفظ على الجهاز».");
+        if (sharePending) {
+          sharePending = false;
+          setShareIdle();
+          $("share").textContent = "خلص التجهيز، اضغط للمشاركة";
+          note("ok", "الملف صار جاهز، اضغط الزر مرة تانية وبتفتح قائمة المشاركة.", "");
         }
       })
       .catch(function () {
@@ -914,7 +970,9 @@ PAGE = r"""<!doctype html>
 
   function openShareSheet(f) {
     setShareIdle();
-    navigator.share({ files: [f], title: f.name }).catch(function (e) {
+    navigator.share({ files: [f], title: f.name }).then(function () {
+      note("ok", "إذا القائمة ما عرضت «حفظ الفيديو»، اضغط مطوّل على الفيديو فوق واختار «حفظ بالفيديو».", "");
+    }).catch(function (e) {
       if (e && e.name === "AbortError") { return; }   // user closed the sheet
       note("err", "المشاركة ما بتشتغل على هالمتصفح. اضغط مطوّل على الفيديو فوق واختار «حفظ بالفيديو»، أو استعمل «حفظ على الجهاز».");
     });
