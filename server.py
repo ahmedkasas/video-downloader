@@ -242,7 +242,8 @@ border:0;border-radius:12px;background:#0f7b6c;color:#fff;font-size:16px;font-we
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "VideoDownloader/1.0"
+    server_version = "VideoDownloader/1.1"
+    protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
         pass
@@ -284,6 +285,9 @@ class Handler(BaseHTTPRequestHandler):
             page = PAGE.replace("__TOKEN__", TOKEN)
             self._send(200, page, "text/html; charset=utf-8")
             return
+        if u.path == "/favicon.ico":
+            self._send(204, b"", "image/x-icon")
+            return
         if u.path == "/api/job":
             jid = qs.get("id", [""])[0]
             job = JOBS.get(jid)
@@ -292,7 +296,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json({"ok": True, "job": {k: v for k, v in job.items() if k != "file"}})
             return
-        if u.path == "/api/file":
+        if u.path in ("/api/file", "/api/media"):
+            if KEY_MODE and not self._authed(qs):
+                self._json({"ok": False, "error": "bad token"}, 403)
+                return
             jid = qs.get("id", [""])[0]
             job = JOBS.get(jid)
             if not job or job.get("state") != "done" or not job.get("file"):
@@ -302,21 +309,62 @@ class Handler(BaseHTTPRequestHandler):
             if not os.path.exists(path):
                 self._json({"ok": False, "error": "file gone"}, 404)
                 return
-            size = os.path.getsize(path)
-            low = path.lower()
-            ctype = ("audio/mpeg" if low.endswith(".mp3") else
-                     "video/webm" if low.endswith(".webm") else
-                     "video/x-matroska" if low.endswith(".mkv") else "video/mp4")
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(size))
-            self.send_header("Content-Disposition",
-                             "attachment; filename*=UTF-8''%s" % quote(os.path.basename(path)))
-            self.end_headers()
-            with open(path, "rb") as fh:
-                shutil.copyfileobj(fh, self.wfile, 256 * 1024)
+            self._stream(path, inline=(u.path == "/api/media"))
             return
         self._json({"ok": False, "error": "not found"}, 404)
+
+    def _stream(self, path, inline=False):
+        size = os.path.getsize(path)
+        low = path.lower()
+        ctype = ("audio/mpeg" if low.endswith(".mp3") else
+                 "video/webm" if low.endswith(".webm") else
+                 "video/x-matroska" if low.endswith(".mkv") else "video/mp4")
+        start, end, status = 0, size - 1, 200
+        rng = (self.headers.get("Range") or "").strip()
+        if rng.startswith("bytes="):
+            spec = rng[6:].split(",")[0].strip()
+            try:
+                if spec.startswith("-"):
+                    start = max(0, size - int(spec[1:]))
+                else:
+                    parts = spec.split("-")
+                    start = int(parts[0])
+                    if len(parts) > 1 and parts[1].strip():
+                        end = min(size - 1, int(parts[1]))
+                if start > end or start >= size:
+                    self.send_response(416)
+                    self.send_header("Content-Range", "bytes */%d" % size)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                status = 206
+            except ValueError:
+                start, end, status = 0, size - 1, 200
+        length = end - start + 1
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        if status == 206:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        disp = "inline" if inline else "attachment"
+        self.send_header("Content-Disposition",
+                         "%s; filename*=UTF-8''%s" % (disp, quote(os.path.basename(path))))
+        self.end_headers()
+        if self.command == "HEAD":
+            return
+        with open(path, "rb") as fh:
+            fh.seek(start)
+            left = length
+            while left > 0:
+                chunk = fh.read(min(256 * 1024, left))
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                left -= len(chunk)
 
     def do_POST(self):
         u = urlparse(self.path)
@@ -470,6 +518,14 @@ PAGE = r"""<!doctype html>
   a.save{display:none;margin-top:12px;text-align:center;background:var(--teal);color:#fff;
     text-decoration:none;font-weight:600;padding:14px;border-radius:12px}
   a.save.show{display:block}
+  .prev{display:none;margin-top:14px;border:1px solid var(--line);border-radius:14px;overflow:hidden;background:#000}
+  .prev.show{display:block}
+  .prev video{display:block;width:100%;max-height:420px;background:#000}
+  button.wide{display:none;width:100%;margin-top:10px;background:#fff;border:1px solid var(--line);color:var(--ink);font-weight:600}
+  button.wide.show{display:block}
+  button.wide:hover{border-color:#cfc6ba}
+  .hint{display:none;font-size:12.5px;color:var(--muted);line-height:1.75;margin-top:8px}
+  .hint.show{display:block}
   .foot{margin:22px 0 0;padding-top:14px;border-top:1px solid var(--line);font-size:12.5px;
     color:var(--muted);line-height:1.7}
 </style>
@@ -519,7 +575,10 @@ PAGE = r"""<!doctype html>
   </div>
 
   <div class="note" id="note"></div>
+  <div class="prev" id="prev"><video id="vid" controls playsinline preload="metadata"></video></div>
   <a class="save" id="save" download>حفظ الفيديو على الجهاز</a>
+  <button class="wide" id="share" type="button">حفظ بالمعرض أو مشاركة</button>
+  <div class="hint" id="hint"></div>
 
   <p class="foot">كل شي يشتغل على جهازك، بدون حساب وبدون مقابل. الملفات تتخزن بمجلد
     <b style="direction:ltr;unicode-bidi:embed">downloads</b> جنب البرنامج.</p>
@@ -530,7 +589,7 @@ PAGE = r"""<!doctype html>
   var TOKEN = new URLSearchParams(location.search).get("t") || "";
   var $ = function (id) { return document.getElementById(id); };
   var input = $("url"), goBtn = $("go"), pasteBtn = $("paste");
-  var chosen = "best", infoTimer = null, pollTimer = null;
+  var chosen = "best", infoTimer = null, pollTimer = null, lastThumb = "";
 
   var LABELS = [["best", "أفضل جودة"], ["2160", "4K"], ["1440", "1440p"],
                 ["1080", "1080p"], ["720", "720p"], ["480", "480p"], ["audio", "صوت MP3"]];
@@ -580,7 +639,7 @@ PAGE = r"""<!doctype html>
       if (d.duration) bits.push(Math.round(d.duration / 60) + " دقيقة");
       if (d.heights && d.heights.length) bits.push("حتى " + d.heights[0] + "p");
       $("upl").textContent = bits.join(" · ");
-      if (d.thumbnail) { $("thumb").src = d.thumbnail; $("thumb").style.display = ""; }
+      if (d.thumbnail) { lastThumb = d.thumbnail; $("thumb").src = d.thumbnail; $("thumb").style.display = ""; }
       else { $("thumb").style.display = "none"; }
       $("meta").className = "meta show";
       renderChips(d.heights || null);
@@ -595,6 +654,8 @@ PAGE = r"""<!doctype html>
   function start(url) {
     if (!/^https?:\/\/\S+$/i.test(url)) { note("err", "الصق رابط فيديو أول."); input.focus(); return; }
     clearNote(); $("save").className = "save"; $("meta").className = "meta";
+    $("prev").className = "prev"; $("vid").removeAttribute("src"); $("vid").load();
+    $("share").className = "wide"; $("hint").className = "hint";
     goBtn.disabled = true; pasteBtn.disabled = true;
     $("prog").className = "prog show"; $("fill").style.width = "0%";
     $("pct").textContent = "0%"; $("spd").textContent = "جاري التحضير...";
@@ -635,14 +696,31 @@ PAGE = r"""<!doctype html>
           goBtn.disabled = false; pasteBtn.disabled = false;
           $("fill").style.width = "100%"; $("pct").textContent = "100%";
           $("spd").textContent = j.size ? (j.size / 1048576).toFixed(1) + " MB" : "";
+          var tok = "&t=" + encodeURIComponent(TOKEN);
           var a = $("save");
-          a.href = "/api/file?id=" + id;
+          a.href = "/api/file?id=" + id + tok;
           a.setAttribute("download", j.name || "video.mp4");
           a.textContent = "";
           a.appendChild(document.createTextNode("حفظ على الجهاز "));
           if (j.size) { var sz = document.createElement("span"); sz.dir = "ltr"; sz.textContent = "(" + (j.size / 1048576).toFixed(1) + " MB)"; a.appendChild(sz); }
           a.className = "save show";
-          note("ok", "خلص التحميل: " + (j.name || ""), "أو افتحه من مجلد downloads جنب البرنامج.");
+
+          if (!(j.name || "").toLowerCase().endsWith(".mp3")) {
+            var vid = $("vid");
+            if (lastThumb) { vid.poster = lastThumb; }
+            vid.src = "/api/media?id=" + id + tok;
+            $("prev").className = "prev show";
+          }
+
+          if (navigator.share && window.File) {
+            var sh = $("share");
+            sh.className = "wide show";
+            sh.onclick = function () { shareFile(id, j.name || "video.mp4", j.size || 0); };
+            var h = $("hint");
+            h.className = "hint show";
+            h.textContent = "على iPhone: من قائمة المشاركة اختار «حفظ الفيديو» وبينزل بالمعرض. على أندرويد: اختار Google Photos أو «حفظ في الجهاز».";
+          }
+          note("ok", "خلص التحميل: " + (j.name || ""), "المعاينة فوق، وتحت في حفظ على الجهاز أو مشاركة.");
         } else if (j.state === "error") {
           clearInterval(pollTimer);
           goBtn.disabled = false; pasteBtn.disabled = false;
@@ -651,6 +729,31 @@ PAGE = r"""<!doctype html>
         }
       }).catch(function () {});
     }, 700);
+  }
+
+  function shareFile(id, name, size) {
+    var sh = $("share");
+    if (size && size > 150 * 1048576) {
+      note("err", "الملف أكبر من 150 ميغا، والمشاركة على الموبايل ممكن تفشل. استعمل «حفظ على الجهاز».");
+      return;
+    }
+    var label = sh.textContent;
+    sh.disabled = true; sh.textContent = "عمّ بجهز الملف...";
+    fetch("/api/file?id=" + id + "&t=" + encodeURIComponent(TOKEN))
+      .then(function (r) { return r.blob(); })
+      .then(function (blob) {
+        var f = new File([blob], name, { type: blob.type || "video/mp4" });
+        if (navigator.canShare && navigator.canShare({ files: [f] })) {
+          return navigator.share({ files: [f], title: name });
+        }
+        throw new Error("unsupported");
+      })
+      .then(function () { sh.disabled = false; sh.textContent = label; })
+      .catch(function (e) {
+        sh.disabled = false; sh.textContent = label;
+        if (e && (e.name === "AbortError")) return;
+        note("err", "المتصفح ما بيدعم المشاركة بملف. استعمل «حفظ على الجهاز».");
+      });
   }
 
   goBtn.onclick = function () { start(input.value.trim()); };
@@ -680,4 +783,3 @@ PAGE = r"""<!doctype html>
 
 if __name__ == "__main__":
     main()
-
